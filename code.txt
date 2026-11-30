@@ -1,0 +1,296 @@
+#include <Wire.h>
+#include <LiquidCrystal.h>
+#include <RTClib.h>
+#include <ArduinoJson.h>
+
+// Инициализация оборудования
+LiquidCrystal lcd(12, 11, 5, 4, 3, 2);
+RTC_DS1307 rtc;
+
+const int BUTTON_PIN = 7;
+const int LED_PIN = 8; // Светодиод индикации режима
+
+// Конечный автомат режимов
+enum Mode { AUTO, MANUAL };
+Mode currentMode = AUTO;
+
+int currentScreen = 1;      
+unsigned long lastScreenTime = 0;
+unsigned long screenInterval = 5000; // 5 секунд
+
+// Антидребезг и фиксация нажатия кнопки
+int buttonState = HIGH;
+int lastButtonState = HIGH;
+unsigned long lastDebounceTime = 0;
+const unsigned long debounceDelay = 50;
+
+// Метрики UART
+unsigned long totalCharsReceived = 0;
+
+// Таймер для JSON-телеметрии
+unsigned long lastJsonTime = 0;
+const unsigned long jsonInterval = 2000; // Раз в 2 секунды
+
+// Функция замера свободной оперативной памяти
+int getFreeRam() {
+  extern int __heap_start, *__brkval;
+  int v;
+  return (int) &v - (__brkval == 0 ? (int) &__heap_start : (int) __brkval);
+}
+
+// Вспомогательная функция парсинга времени формата ЧЧ:ММ:СС
+bool parseAndSetTime(String timeStr) {
+  int firstColon = timeStr.indexOf(':');
+  int secondColon = timeStr.lastIndexOf(':');
+  
+  if (firstColon > 0 && secondColon > firstColon) {
+    int h = timeStr.substring(0, firstColon).toInt();
+    int m = timeStr.substring(firstColon + 1, secondColon).toInt();
+    int s = timeStr.substring(secondColon + 1).toInt();
+    
+    if (h >= 0 && h < 24 && m >= 0 && m < 60 && s >= 0 && s < 60) {
+      DateTime now = rtc.now();
+      rtc.adjust(DateTime(now.year(), now.month(), now.day(), h, m, s));
+      return true;
+    }
+  }
+  return false;
+}
+
+void setup() {
+  Serial.begin(9600);
+  lcd.begin(16, 2);
+  
+  pinMode(BUTTON_PIN, INPUT_PULLUP);
+  pinMode(LED_PIN, OUTPUT);
+  digitalWrite(LED_PIN, LOW); // В режиме AUTO светодиод выключен
+
+  if (!rtc.begin()) {
+    lcd.print("RTC Error!");
+    while (1);
+  }
+
+  // Обязательный ввод времени при старте контроллера
+  lcd.clear();
+  lcd.setCursor(0, 0);
+  lcd.print("Set start time:");
+  lcd.setCursor(0, 1);
+  lcd.print("HH:MM:SS in UART");
+  
+  Serial.println("=== SYSTEM START ===");
+  Serial.println("Enter current time in format HH:MM:SS (e.g., 12:30:00):");
+
+  bool timeIsSet = false;
+  while (!timeIsSet) {
+    if (Serial.available() > 0) {
+      String input = Serial.readStringUntil('\n');
+      input.trim();
+      if (parseAndSetTime(input)) {
+        timeIsSet = true;
+        Serial.println("Time accepted! Starting AUTO mode...");
+      } else {
+        Serial.println("Invalid format! Use HH:MM:SS (00:00:00 - 23:59:59):");
+      }
+    }
+  }
+
+  lcd.clear();
+  lastScreenTime = millis();
+}
+
+void loop() {
+  handleButton();
+  handleUart();
+  
+  if (currentMode == AUTO) {
+    manageScreens();
+  }
+  
+  sendTelemetry();
+}
+
+void handleButton() {
+  int reading = digitalRead(BUTTON_PIN);
+  
+  if (reading != lastButtonState) {
+    lastDebounceTime = millis();
+  }
+
+  if ((millis() - lastDebounceTime) > debounceDelay) {
+    if (reading != buttonState) {
+      buttonState = reading;
+
+      // Срабатываем только в момент нажатия (переход в LOW)
+      if (buttonState == LOW) {
+        if (currentMode == AUTO) {
+          currentMode = MANUAL;
+          digitalWrite(LED_PIN, HIGH); // Включаем светодиод в ручном режиме
+          
+          lcd.clear();
+          lcd.setCursor(0, 0);
+          lcd.print("MANUAL MODE");
+          lcd.setCursor(0, 1);
+          lcd.print("Waiting UART...");
+          
+          Serial.println("\n--- MANUAL MODE (LED ON) ---");
+          Serial.println("Commands: time:HH:MM:SS | delay:SEC | text:YOUR_TEXT");
+        } else {
+          currentMode = AUTO;
+          digitalWrite(LED_PIN, LOW); // Выключаем светодиод в авто-режиме
+          
+          lastScreenTime = millis(); 
+          lcd.clear();
+          Serial.println("\n--- AUTO MODE (LED OFF) ---");
+        }
+      }
+    }
+  }
+  lastButtonState = reading;
+}
+
+void manageScreens() {
+  static unsigned long lastDisplayUpdate = 0;
+
+  // Переключение экранов по интервалу
+  if (millis() - lastScreenTime >= screenInterval) {
+    lastScreenTime = millis();
+    currentScreen++;
+    if (currentScreen > 3) currentScreen = 1;
+    lcd.clear();
+    lastDisplayUpdate = 0; // Принудительно обновляем данные сразу после смены экрана
+  }
+
+  // Обновление текста на дисплее раз в 1 секунду (убирает мерцание)
+  if (millis() - lastDisplayUpdate >= 1000) {
+    lastDisplayUpdate = millis();
+    
+    DateTime now = rtc.now();
+    char buf[17]; // Исправлено: массив на 17 байт (16 символов + \0)
+    
+    switch (currentScreen) {
+      case 1: // Время (с точностью до секунд) + Статус
+        lcd.setCursor(0, 0);
+        snprintf(buf, sizeof(buf), "Time: %02d:%02d:%02d  ", now.hour(), now.minute(), now.second());
+        lcd.print(buf);
+        
+        lcd.setCursor(0, 1);
+        lcd.print("System Monitor  ");
+        break;
+
+      case 2: // Аптайм
+        lcd.setCursor(0, 0);
+        lcd.print("Uptime:         ");
+        lcd.setCursor(0, 1);
+        snprintf(buf, sizeof(buf), "%lu sec          ", millis() / 1000);
+        lcd.print(buf);
+        break;
+
+      case 3: // Свободная RAM
+        lcd.setCursor(0, 0);
+        lcd.print("Free RAM:       ");
+        lcd.setCursor(0, 1);
+        snprintf(buf, sizeof(buf), "%d bytes        ", getFreeRam());
+        lcd.print(buf);
+        break;
+    }
+  }
+}
+
+void handleUart() {
+  if (Serial.available() > 0) {
+    String input = Serial.readStringUntil('\n');
+    input.trim();
+    
+    if (input.length() == 0) return;
+
+    // В автоматическом режиме запрещаем любые настройки
+    if (currentMode == AUTO) {
+      Serial.println("Error: Switch to MANUAL mode (press button) to use commands.");
+      return;
+    }
+
+    totalCharsReceived += input.length();
+
+    // 1. Перезадание времени
+    if (input.startsWith("time:")) {
+      String timeArg = input.substring(5);
+      if (parseAndSetTime(timeArg)) {
+        Serial.println("OK: Time updated.");
+        lcd.clear();
+        lcd.setCursor(0, 0);
+        lcd.print("Time Updated!");
+        lcd.setCursor(0, 1);
+        lcd.print(timeArg);
+      } else {
+        Serial.println("Error: Invalid time. Use time:HH:MM:SS");
+      }
+    } 
+    // 2. Изменение задержки переключения экранов
+    else if (input.startsWith("delay:")) {
+      int value = input.substring(6).toInt();
+      if (value >= 1 && value <= 60) {
+        screenInterval = value * 1000UL;
+        Serial.print("OK: Screen delay set to ");
+        Serial.print(value);
+        Serial.println(" sec.");
+        
+        lcd.clear();
+        lcd.setCursor(0, 0);
+        lcd.print("Delay Updated:");
+        lcd.setCursor(0, 1);
+        lcd.print(String(value) + " sec");
+      } else {
+        Serial.println("Error: Delay must be between 1 and 60 seconds.");
+      }
+    } 
+    // 3. Вывод собственной строки на дисплей
+    else if (input.startsWith("text:")) {
+      String customText = input.substring(5);
+      int len = customText.length();
+
+      if (len > 32) {
+        Serial.print("Error: Text is too long (");
+        Serial.print(len);
+        Serial.println(" chars). Maximum allowed is 32 characters (2 lines x 16).");
+        
+        lcd.clear();
+        lcd.setCursor(0, 0);
+        lcd.print("Error: Too long!");
+        lcd.setCursor(0, 1);
+        lcd.print("Max 32 chars");
+      } else {
+        Serial.println("OK: Text displayed on LCD.");
+        lcd.clear();
+        if (len <= 16) {
+          lcd.setCursor(0, 0);
+          lcd.print(customText);
+        } else {
+          lcd.setCursor(0, 0);
+          lcd.print(customText.substring(0, 16));
+          lcd.setCursor(0, 1);
+          lcd.print(customText.substring(16, len));
+        }
+      }
+    } 
+    else {
+      Serial.println("Unknown command. Available: time:HH:MM:SS | delay:SEC | text:MSG");
+    }
+  }
+}
+
+void sendTelemetry() {
+  if (millis() - lastJsonTime >= jsonInterval) {
+    lastJsonTime = millis();
+
+    JsonDocument doc; 
+
+    doc["mode"] = (currentMode == AUTO) ? "AUTO" : "MANUAL";
+    doc["led_state"] = (currentMode == MANUAL);
+    doc["screen_id"] = (currentMode == AUTO) ? currentScreen : 0;
+    doc["delay_sec"] = screenInterval / 1000;
+    doc["chars_cnt"] = totalCharsReceived;
+
+    serializeJson(doc, Serial);
+    Serial.println(); 
+  }
+}
